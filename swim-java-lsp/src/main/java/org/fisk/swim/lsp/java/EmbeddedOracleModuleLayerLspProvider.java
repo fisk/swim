@@ -18,6 +18,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.TimeUnit;
 
 import java.util.concurrent.CompletableFuture;
@@ -40,6 +41,16 @@ final class EmbeddedOracleModuleLayerLspProvider implements JavaLspProvider {
             "Embedded Oracle Java LSP requires launching Swim with the NetBeans JVM compatibility flags. "
                     + "Use ~/.swim/bin/swim or an equivalent launcher.";
     private final Path _extensionPath;
+    private volatile List<?> _cleanupProblems = List.of();
+    private volatile java.lang.ref.WeakReference<ClassLoader> _runtimeReference = new java.lang.ref.WeakReference<>(null);
+
+    java.lang.ref.WeakReference<ClassLoader> runtimeReference() {
+        return _runtimeReference;
+    }
+
+    List<?> cleanupProblems() {
+        return _cleanupProblems;
+    }
 
     EmbeddedOracleModuleLayerLspProvider(Path extensionPath) {
         _extensionPath = extensionPath;
@@ -112,11 +123,16 @@ final class EmbeddedOracleModuleLayerLspProvider implements JavaLspProvider {
         Path cacheDir = workspacePath.resolve("cachedir");
         Files.createDirectories(userDir);
         Files.createDirectories(cacheDir);
+        configureMavenApi(nbcodeRoot, userDir);
         List<String> clusterPaths = clusterPaths(nbcodeRoot);
         _log.debug("Embedded NetBeans clusters: {}", clusterPaths);
-        var loader = new URLClassLoader(
+        var loader = new RuntimeLoader(
                 platformLibClasspath(platformHome).toArray(URL[]::new),
                 EmbeddedOracleModuleLayerLspProvider.class.getClassLoader());
+        _runtimeReference = new java.lang.ref.WeakReference<>(loader);
+        Class<?> lifecycleType = loader.loadClass(EmbeddedNetBeansLifecycle.class.getName());
+        Object lifecycle = lifecycleType.getConstructor(ClassLoader.class).newInstance(loader);
+        var bootLoader = new AtomicReference<ClassLoader>();
         var socketFuture = new CompletableFuture<Socket>();
         var serverSocket = new ServerSocket(0, 1, Inet4Address.getLoopbackAddress());
         Class<?> mainImplClass = loader.loadClass("org.netbeans.MainImpl");
@@ -135,8 +151,11 @@ final class EmbeddedOracleModuleLayerLspProvider implements JavaLspProvider {
         _log.debug("Embedded NetBeans system properties: {}", systemProperties);
         var previousProperties = applySystemProperties(systemProperties);
         Socket languageServerSocket = null;
+        var platformGroup = new ThreadGroup("swim-embedded-netbeans");
+        lifecycleType.getMethod("setThreadGroup", ThreadGroup.class).invoke(lifecycle, platformGroup);
         var bootThread = new Thread(
-                () -> runNetBeansBoot(loader, execute, launchArgs, socketFuture),
+                platformGroup,
+                () -> runNetBeansBoot(loader, execute, launchArgs, socketFuture, bootLoader),
                 "swim-oracle-java-embedded");
         bootThread.setDaemon(true);
         bootThread.start();
@@ -146,10 +165,18 @@ final class EmbeddedOracleModuleLayerLspProvider implements JavaLspProvider {
         acceptThread.start();
 
         Future<?> listening = null;
+        var requests = java.util.concurrent.Executors.newCachedThreadPool(task -> {
+            var thread = new Thread(task, "swim-java-lsp-transport");
+            thread.setDaemon(true);
+            thread.setContextClassLoader(ClassLoader.getPlatformClassLoader());
+            return thread;
+        });
         try {
             languageServerSocket = socketFuture.get(timeoutSeconds, TimeUnit.SECONDS);
+            lifecycleType.getMethod("prepareHost", ClassLoader.class).invoke(lifecycle, bootLoader.get());
             _log.debug("Embedded NetBeans accepted language server socket on {}", serverSocket.getLocalPort());
-            var launcher = LSPLauncher.createClientLauncher(client, languageServerSocket.getInputStream(), languageServerSocket.getOutputStream());
+            var launcher = LSPLauncher.createClientLauncher(client, languageServerSocket.getInputStream(), languageServerSocket.getOutputStream(),
+                    requests, java.util.function.Function.identity());
             listening = launcher.startListening();
             LanguageServer server = launcher.getRemoteProxy();
 
@@ -165,18 +192,31 @@ final class EmbeddedOracleModuleLayerLspProvider implements JavaLspProvider {
 
             Socket finalLanguageServerSocket = languageServerSocket;
             Future<?> finalListening = listening;
+            var closed = new AtomicBoolean();
             AutoCloseable closeable = () -> {
+                if (!closed.compareAndSet(false, true)) {
+                    return;
+                }
                 try {
                     server.shutdown().get(5, TimeUnit.SECONDS);
                 } catch (Exception e) {
                 }
-                closeBootstrapResources(finalLanguageServerSocket, serverSocket, bootThread, previousProperties, finalListening);
+                lifecycleType.getMethod("beginShutdown").invoke(lifecycle);
+                lifecycleType.getMethod("awaitProjectInitialization", ClassLoader.class).invoke(lifecycle, bootLoader.get());
+                closeBootstrapResources(finalLanguageServerSocket, serverSocket, bootThread, null, finalListening);
+                requests.shutdownNow();
+                shutdownPlatform(lifecycleType, lifecycle, bootLoader.get());
+                restoreSystemProperties(previousProperties);
             };
 
             return new Session(server, initialized.getCapabilities(), closeable, "oracle-embedded");
         } catch (Exception e) {
-            closeBootstrapResources(languageServerSocket, serverSocket, bootThread, previousProperties, listening);
-            if (allowWorkspaceReset && shouldResetWorkspace(workspacePath, e)) {
+            lifecycleType.getMethod("beginShutdown").invoke(lifecycle);
+            closeBootstrapResources(languageServerSocket, serverSocket, bootThread, null, listening);
+            requests.shutdownNow();
+            shutdownPlatform(lifecycleType, lifecycle, bootLoader.get());
+            restoreSystemProperties(previousProperties);
+            if (allowWorkspaceReset && _cleanupProblems.isEmpty() && shouldResetWorkspace(workspacePath, e)) {
                 _log.warn("Resetting embedded Java LSP workspace at {} after recoverable bootstrap failure", workspacePath);
                 deleteRecursively(workspacePath);
                 return start(projectPath, workspacePath, client, clientCapabilities, initializationOptions, timeoutSeconds, false);
@@ -187,6 +227,31 @@ final class EmbeddedOracleModuleLayerLspProvider implements JavaLspProvider {
 
     boolean hasExtensionPayload() {
         return _extensionPath != null && Files.isDirectory(_extensionPath);
+    }
+
+    private static void configureMavenApi(Path nbcodeRoot, Path userDir) throws IOException {
+        String moduleFile = "org-netbeans-api-maven.xml";
+        Path bundled = nbcodeRoot.resolve("java/config/Modules").resolve(moduleFile);
+        Path local = userDir.resolve("config/Modules").resolve(moduleFile);
+        if (!Files.isRegularFile(bundled) || Files.exists(local)) {
+            return;
+        }
+        String configuration = Files.readString(bundled);
+        String autoload = "<param name=\"autoload\">true</param>";
+        if (!configuration.contains(autoload)) {
+            return;
+        }
+        // The Maven layer references MavenActions without a module dependency.
+        // Keep that API enabled in our private userdir instead of leaving its
+        // autoload module unreachable. Never modify the shared extension payload.
+        configuration = configuration.replace(autoload,
+                "<param name=\"autoload\">false</param>\n    <param name=\"enabled\">true</param>");
+        Files.createDirectories(local.getParent());
+        try {
+            Files.writeString(local, configuration, java.nio.file.StandardOpenOption.CREATE_NEW);
+        } catch (java.nio.file.FileAlreadyExistsException ignored) {
+            // Another editor configured this workspace while we read the payload.
+        }
     }
 
     static boolean hasRequiredJvmAccess() {
@@ -209,7 +274,8 @@ final class EmbeddedOracleModuleLayerLspProvider implements JavaLspProvider {
             ClassLoader loader,
             Method execute,
             String[] args,
-            CompletableFuture<Socket> socketFuture) {
+            CompletableFuture<Socket> socketFuture,
+            AtomicReference<ClassLoader> bootLoader) {
         Thread current = Thread.currentThread();
         ClassLoader previous = current.getContextClassLoader();
         current.setContextClassLoader(loader);
@@ -234,6 +300,7 @@ final class EmbeddedOracleModuleLayerLspProvider implements JavaLspProvider {
                     _log.warn("Embedded NetBeans bootstrap completed without a main entrypoint");
                     return;
                 }
+                bootLoader.set(mainMethod.getDeclaringClass().getClassLoader());
                 mainMethod.invoke(null, (Object) args);
             } catch (Exception e) {
                 Throwable cause = e.getCause() == null ? e : e.getCause();
@@ -243,6 +310,52 @@ final class EmbeddedOracleModuleLayerLspProvider implements JavaLspProvider {
                 System.setOut(previousOut);
                 System.setErr(previousErr);
                 current.setContextClassLoader(previous);
+            }
+        }
+    }
+
+    private void shutdownPlatform(Class<?> lifecycleType, Object lifecycle, ClassLoader bootLoader) {
+        try {
+            var problems = (List<?>) lifecycleType.getMethod("shutdown", ClassLoader.class).invoke(lifecycle, bootLoader);
+            _cleanupProblems = problems;
+            if (!problems.isEmpty()) {
+                _log.warn("Embedded NetBeans cleanup results: {}", problems);
+            }
+        } catch (Exception e) {
+            _cleanupProblems = List.of("Platform cleanup failed: " + e);
+            _log.warn("Unable to finish embedded NetBeans platform cleanup", e);
+        }
+    }
+
+    private static final class RuntimeLoader extends URLClassLoader {
+        private static final String BRIDGE = EmbeddedNetBeansLifecycle.class.getName();
+
+        RuntimeLoader(URL[] urls, ClassLoader parent) {
+            super(urls, parent);
+        }
+
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            if (!name.equals(BRIDGE) && !name.startsWith(BRIDGE + "$")) {
+                return super.loadClass(name, resolve);
+            }
+            synchronized (getClassLoadingLock(name)) {
+                Class<?> type = findLoadedClass(name);
+                if (type == null) {
+                    try (var input = EmbeddedOracleModuleLayerLspProvider.class.getResourceAsStream("/" + name.replace('.', '/') + ".class")) {
+                        if (input == null) {
+                            throw new ClassNotFoundException(name);
+                        }
+                        byte[] bytes = input.readAllBytes();
+                        type = defineClass(name, bytes, 0, bytes.length);
+                    } catch (IOException e) {
+                        throw new ClassNotFoundException(name, e);
+                    }
+                }
+                if (resolve) {
+                    resolveClass(type);
+                }
+                return type;
             }
         }
     }
@@ -257,6 +370,12 @@ final class EmbeddedOracleModuleLayerLspProvider implements JavaLspProvider {
     }
 
     private void restoreSystemProperties(java.util.Map<String, String> previousProperties) {
+        if (!_cleanupProblems.isEmpty()) {
+            // A surviving platform service may still consult netbeans.user.
+            // Clearing it can make NetBeans terminate the entire shared JVM.
+            _log.warn("Retaining embedded NetBeans bootstrap properties after incomplete cleanup");
+            return;
+        }
         for (var entry : previousProperties.entrySet()) {
             if (entry.getValue() == null) {
                 System.clearProperty(entry.getKey());
@@ -326,7 +445,7 @@ final class EmbeddedOracleModuleLayerLspProvider implements JavaLspProvider {
         } catch (Exception e) {
         }
         boolean stopped = waitForNetBeansBootThread(bootThread);
-        // Do not close the loader; NetBeans may still load platform classes on shutdown cleanup threads.
+        // The platform cleanup must finish before its loader can be closed.
         if (stopped && previousProperties != null) {
             for (var entry : previousProperties.entrySet()) {
                 if (entry.getValue() == null) {

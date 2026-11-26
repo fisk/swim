@@ -7,11 +7,15 @@ import org.eclipse.lsp4j.ServerCapabilities;
 import org.eclipse.lsp4j.services.LanguageClient;
 import org.eclipse.lsp4j.services.LanguageServer;
 
-interface JavaLspProvider {
+interface JavaLspProvider extends AutoCloseable {
     record Session(LanguageServer server, ServerCapabilities capabilities, AutoCloseable closeable, String description) {
     }
 
     boolean isAvailable();
+
+    @Override
+    default void close() {
+    }
 
     Session start(
             Path projectPath,

@@ -1,5 +1,10 @@
 # Development Notes
 
+## Embedded Java Language Server
+
+- NetBeans must run inside the editor JVM and share its Java heap. A separate language-server process is not an acceptable fix for lifecycle or memory problems.
+- Embedded shutdown must not call `System.exit` or `LifecycleManager.exit`, which would terminate the editor. Preserve the shared JVM while shutting down owned platform services.
+
 ## Nemo Editor-Control Sandboxing
 
 Nemo can inspect and drive the editor through host-approved editor-control tools. Treat this as a security boundary.

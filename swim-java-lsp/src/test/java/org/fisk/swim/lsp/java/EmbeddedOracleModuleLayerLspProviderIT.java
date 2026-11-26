@@ -1,20 +1,29 @@
 package org.fisk.swim.lsp.java;
 
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Set;
+import java.lang.ref.WeakReference;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 
 import org.eclipse.lsp4j.ApplyWorkspaceEditParams;
 import org.eclipse.lsp4j.ApplyWorkspaceEditResponse;
 import org.eclipse.lsp4j.ClientCapabilities;
 import org.eclipse.lsp4j.ConfigurationParams;
 import org.eclipse.lsp4j.DidOpenTextDocumentParams;
+import org.eclipse.lsp4j.DocumentSymbol;
+import org.eclipse.lsp4j.DocumentSymbolParams;
 import org.eclipse.lsp4j.MessageActionItem;
 import org.eclipse.lsp4j.MessageParams;
 import org.eclipse.lsp4j.ProgressParams;
@@ -25,6 +34,7 @@ import org.eclipse.lsp4j.SemanticTokensCapabilities;
 import org.eclipse.lsp4j.SemanticTokensClientCapabilitiesRequests;
 import org.eclipse.lsp4j.SemanticTokensParams;
 import org.eclipse.lsp4j.ShowMessageRequestParams;
+import org.eclipse.lsp4j.SymbolInformation;
 import org.eclipse.lsp4j.TextDocumentIdentifier;
 import org.eclipse.lsp4j.TextDocumentClientCapabilities;
 import org.eclipse.lsp4j.TextDocumentItem;
@@ -34,6 +44,12 @@ import org.eclipse.lsp4j.WorkDoneProgressCreateParams;
 import org.eclipse.lsp4j.WorkspaceClientCapabilities;
 import org.eclipse.lsp4j.WorkspaceFolder;
 import org.eclipse.lsp4j.services.LanguageClient;
+import org.eclipse.lsp4j.jsonrpc.messages.Either;
+import org.fisk.swim.lsp.shared.AsyncLspRequestQueue;
+import org.fisk.swim.lsp.shared.LspDocumentChangeBatcher;
+import org.fisk.swim.text.Buffer;
+import org.fisk.swim.text.BufferContext;
+import org.fisk.swim.ui.Rect;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -49,9 +65,6 @@ class EmbeddedOracleModuleLayerLspProviderIT {
         Path extensionPath = EmbeddedOracleModuleLayerLspProvider.resolveOracleExtensionPath();
         var provider = new EmbeddedOracleModuleLayerLspProvider(extensionPath);
         Assumptions.assumeTrue(provider.isAvailable(), "Oracle Java extension payload not available");
-        Assumptions.assumeTrue(
-                EmbeddedOracleModuleLayerLspProvider.hasRequiredJvmAccess(),
-                "Embedded provider requires the NetBeans-compatible JVM launcher flags");
 
         Path project = tempDir.resolve("demo");
         Path workspace = workspace("temp-project");
@@ -100,14 +113,101 @@ class EmbeddedOracleModuleLayerLspProviderIT {
     }
 
     @Test
+    @Timeout(90)
+    void embeddedRuntimeClassLoaderIsCollectibleAfterShutdown() throws Exception {
+        var reference = startAndCloseRuntime();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+        while (!reference.refersTo(null) && System.nanoTime() < deadline) {
+            System.gc();
+            // ObjectStreamClass drains its soft-reference queues lazily on the
+            // next serialization, as happens when the next runtime writes caches.
+            try (var stream = new java.io.ObjectOutputStream(java.io.OutputStream.nullOutputStream())) {
+                stream.writeObject(new java.util.ArrayList<>());
+            }
+            Thread.sleep(100);
+        }
+        assertTrue(reference.refersTo(null), "Closed NetBeans runtime still has a GC root");
+    }
+
+    private WeakReference<ClassLoader> startAndCloseRuntime() throws Exception {
+        return startAndCloseRuntime(workspace("collectible"));
+    }
+
+    private WeakReference<ClassLoader> startAndCloseRuntime(Path workspace) throws Exception {
+        var provider = new EmbeddedOracleModuleLayerLspProvider(
+                EmbeddedOracleModuleLayerLspProvider.resolveOracleExtensionPath());
+        Assumptions.assumeTrue(provider.isAvailable());
+        Path project = tempDir.resolve("collectible-project");
+        Files.createDirectories(project);
+        Files.writeString(project.resolve("Example.java"), "class Example {}\n");
+        var hostOut = System.out;
+        var hostErr = System.err;
+        var session = provider.start(project, workspace, new SilentLanguageClient(project),
+                basicCapabilities(), initializationOptions(), 30);
+        var reference = provider.runtimeReference();
+        try {
+            org.junit.jupiter.api.Assertions.assertSame(hostOut, System.out);
+            org.junit.jupiter.api.Assertions.assertSame(hostErr, System.err);
+            assertFalse(reference.refersTo(null));
+        } finally {
+            session.closeable().close();
+        }
+        org.junit.jupiter.api.Assertions.assertSame(hostOut, System.out);
+        org.junit.jupiter.api.Assertions.assertSame(hostErr, System.err);
+        assertTrue(provider.cleanupProblems().isEmpty(), () -> "Platform cleanup: " + provider.cleanupProblems());
+        return reference;
+    }
+
+    @Test
+    @Timeout(120)
+    void repeatedEmbeddedReloadsReleaseLoadersAndPreserveHostState() throws Exception {
+        Path workspace = workspace("repeated-embedded");
+        Path marker = workspace.resolve("cache-marker");
+        var done = new java.util.concurrent.CountDownLatch(1);
+        var interrupted = new java.util.concurrent.atomic.AtomicBoolean();
+        ClassLoader hostLoader = Thread.currentThread().getContextClassLoader();
+        var sentinel = new Thread(() -> {
+            try {
+                done.await();
+            } catch (InterruptedException e) {
+                interrupted.set(true);
+            }
+        }, "synthetic-editor-worker");
+        sentinel.start();
+        var references = new java.util.ArrayList<WeakReference<ClassLoader>>();
+        try {
+            for (int reload = 0; reload < 3; reload++) {
+                references.add(startAndCloseRuntime(workspace));
+                if (reload > 0) {
+                    assertTrue(Files.exists(marker), "Reload discarded cached workspace data");
+                }
+                Files.writeString(marker, "Synthetic cache marker");
+                assertTrue(sentinel.isAlive(), "NetBeans cleanup stopped an editor worker");
+                assertFalse(interrupted.get());
+                org.junit.jupiter.api.Assertions.assertSame(hostLoader, sentinel.getContextClassLoader());
+                org.junit.jupiter.api.Assertions.assertSame(hostLoader, Thread.currentThread().getContextClassLoader());
+            }
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+            while (references.stream().anyMatch(reference -> !reference.refersTo(null)) && System.nanoTime() < deadline) {
+                System.gc();
+                try (var stream = new java.io.ObjectOutputStream(java.io.OutputStream.nullOutputStream())) {
+                    stream.writeObject(new java.util.ArrayList<>());
+                }
+                Thread.sleep(100);
+            }
+            assertTrue(references.stream().allMatch(reference -> reference.refersTo(null)), "Reload retained an embedded NetBeans loader");
+        } finally {
+            done.countDown();
+            sentinel.join(1000);
+        }
+    }
+
+    @Test
     @Timeout(60)
     void embeddedProviderInitializesAgainstRealSwimCoreModule() throws Exception {
         Path extensionPath = EmbeddedOracleModuleLayerLspProvider.resolveOracleExtensionPath();
         var provider = new EmbeddedOracleModuleLayerLspProvider(extensionPath);
         Assumptions.assumeTrue(provider.isAvailable(), "Oracle Java extension payload not available");
-        Assumptions.assumeTrue(
-                EmbeddedOracleModuleLayerLspProvider.hasRequiredJvmAccess(),
-                "Embedded provider requires the NetBeans-compatible JVM launcher flags");
 
         Path project = Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
         Assumptions.assumeTrue(Files.isRegularFile(project.resolve("pom.xml")),
@@ -144,14 +244,46 @@ class EmbeddedOracleModuleLayerLspProviderIT {
     }
 
     @Test
+    @Timeout(60)
+    void sessionShutdownReleasesNetBeansRuntimeThreads() throws Exception {
+        var provider = new EmbeddedOracleModuleLayerLspProvider(
+                EmbeddedOracleModuleLayerLspProvider.resolveOracleExtensionPath());
+        Assumptions.assumeTrue(provider.isAvailable(), "Oracle Java extension payload not available");
+        Path project = tempDir.resolve("shutdown-project");
+        Files.createDirectories(project);
+        Files.writeString(project.resolve("Example.java"), "class Example {}\n");
+        Set<Thread> previousThreads = Set.copyOf(Thread.getAllStackTraces().keySet());
+        var session = provider.start(project, workspace("shutdown"), new SilentLanguageClient(project),
+                basicCapabilities(), initializationOptions(), 30);
+        ClassLoader runtimeLoader = provider.runtimeReference().get();
+        session.closeable().close();
+
+        assertTrue(provider.cleanupProblems().isEmpty(), () -> "Platform cleanup: " + provider.cleanupProblems());
+
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        List<String> retained;
+        do {
+            retained = Thread.getAllStackTraces().entrySet().stream()
+                    .filter(entry -> !previousThreads.contains(entry.getKey()))
+                    .filter(entry -> java.util.Arrays.stream(entry.getValue()).anyMatch(frame ->
+                            frame.getClassName().startsWith("org.netbeans.")
+                                    || frame.getClassName().startsWith("org.openide.")))
+                    .map(entry -> entry.getKey().getName() + " [loader=" + entry.getKey().getClass().getClassLoader()
+                            + ", context=" + entry.getKey().getContextClassLoader() + "]").sorted().toList();
+            if (retained.isEmpty()) {
+                break;
+            }
+            Thread.sleep(25);
+        } while (System.nanoTime() < deadline);
+        assertTrue(retained.isEmpty(), "Closed Java server retained platform threads: " + retained + "; runtime=" + runtimeLoader);
+    }
+
+    @Test
     @Timeout(90)
     void embeddedProviderServesSemanticTokensForRealSwimRuntimeFile() throws Exception {
         Path extensionPath = EmbeddedOracleModuleLayerLspProvider.resolveOracleExtensionPath();
         var provider = new EmbeddedOracleModuleLayerLspProvider(extensionPath);
         Assumptions.assumeTrue(provider.isAvailable(), "Oracle Java extension payload not available");
-        Assumptions.assumeTrue(
-                EmbeddedOracleModuleLayerLspProvider.hasRequiredJvmAccess(),
-                "Embedded provider requires the NetBeans-compatible JVM launcher flags");
 
         Path project = Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
         Path javaFile = project.resolve("src/main/java/org/fisk/swim/SwimRuntime.java");
@@ -193,6 +325,100 @@ class EmbeddedOracleModuleLayerLspProviderIT {
         } finally {
             session.closeable().close();
         }
+    }
+
+    @Test
+    @Timeout(90)
+    void embeddedClientKeepsDocumentValidAcrossExternalReplacements() throws Exception {
+        var provider = new EmbeddedOracleModuleLayerLspProvider(
+                EmbeddedOracleModuleLayerLspProvider.resolveOracleExtensionPath());
+        Assumptions.assumeTrue(provider.isAvailable(), "Oracle Java extension payload not available");
+        Path project = tempDir.resolve("replacement-project");
+        Path file = project.resolve("src/main/java/demo/Example.java");
+        Files.createDirectories(file.getParent());
+        Files.writeString(project.resolve("pom.xml"), """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                  <modelVersion>4.0.0</modelVersion>
+                  <groupId>demo</groupId><artifactId>replacement</artifactId><version>1</version>
+                </project>
+                """);
+        Files.writeString(file, "package demo;\nclass Example { int field0; }\n");
+        var failures = new CopyOnWriteArrayList<Throwable>();
+        var handler = new Handler() {
+            @Override
+            public void publish(LogRecord record) {
+                if (record.getThrown() != null && record.getMessage() != null
+                        && record.getMessage().startsWith("Notification threw an exception")) {
+                    failures.add(record.getThrown());
+                }
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        var logger = Logger.getLogger("org.eclipse.lsp4j.jsonrpc.RemoteEndpoint");
+        logger.addHandler(handler);
+        var client = new JavaLSPClient(provider);
+        setField(client, JavaLSPClient.class, "_swimHomePath", tempDir.resolve("swim-home"));
+        try {
+            client.startServer(project);
+            client.ensureInit();
+            var context = new BufferContext(Rect.create(0, 0, 80, 20), file);
+            setField(context.getBuffer(), Buffer.class, "_languageMode", client);
+            client.didOpen(context);
+            assertTrue(documentSymbols(client, context).toString().contains("field0"));
+
+            for (int revision = 1; revision <= 6; revision++) {
+                context.getBuffer().insert("// pending edit \uD83D\uDE00\n");
+                context.getBuffer().replaceContentsFromExternal(
+                        "package demo;\nclass Example {\n  int field" + revision + ";\n}\n");
+                context.getBuffer().insert("// after replacement\n");
+                assertTrue(documentSymbols(client, context).toString().contains("field" + revision),
+                        "Expected symbols from the latest replacement");
+            }
+            context.getBuffer().replaceContentsFromExternal("");
+            context.getBuffer().insert("package demo; class Example { int finalField; }");
+            assertTrue(documentSymbols(client, context).toString().contains("finalField"));
+            assertTrue(failures.isEmpty(), () -> "NetBeans rejected a document notification: " + failures);
+            context.getBuffer().close();
+        } finally {
+            client.shutdown();
+            logger.removeHandler(handler);
+        }
+    }
+
+    private static List<Either<SymbolInformation, DocumentSymbol>> documentSymbols(
+            JavaLSPClient client, BufferContext context) throws Exception {
+        var result = new CompletableFuture<List<Either<SymbolInformation, DocumentSymbol>>>();
+        var queue = (AsyncLspRequestQueue) getField(client, "_lspRequestQueue");
+        var batcher = (LspDocumentChangeBatcher) getField(client, "_documentChangeBatcher");
+        queue.execute("replacement test document symbols", () -> {
+            try {
+                batcher.flush(context.getBuffer().getURI().toString());
+                result.complete(client.getServer().getTextDocumentService().documentSymbol(
+                        new DocumentSymbolParams(context.getBuffer().getTextDocumentID())).get(15, TimeUnit.SECONDS));
+            } catch (Exception e) {
+                result.completeExceptionally(e);
+            }
+        });
+        return result.get(20, TimeUnit.SECONDS);
+    }
+
+    private static Object getField(Object target, String name) throws Exception {
+        var field = JavaLSPClient.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(target);
+    }
+
+    private static void setField(Object target, Class<?> type, String name, Object value) throws Exception {
+        var field = type.getDeclaredField(name);
+        field.setAccessible(true);
+        field.set(target, value);
     }
 
     @Test

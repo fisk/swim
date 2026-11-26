@@ -1,6 +1,9 @@
 module org.fisk.swim.java.lsp {
     requires com.google.gson;
     requires java.compiler;
+    requires java.logging;
+    requires java.desktop;
+    requires java.prefs;
     requires org.eclipse.lsp4j;
     requires org.eclipse.lsp4j.jsonrpc;
     requires org.fisk.swim.core;

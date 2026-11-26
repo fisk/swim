@@ -302,16 +302,13 @@ public class Buffer {
 
     /**
      * Replaces this buffer after an external tool changed its backing file.
-     * This is deliberately not expressed as a remove/insert edit: language
-     * servers need a didClose/didOpen resynchronization, not a sequence of
-     * incremental ranges calculated against stale text layout.
+     * Language modes receive both snapshots so they can synchronize the change
+     * without deriving incremental ranges from the newly replaced text layout.
      */
     public void replaceContentsFromExternal(String content) {
         var mode = languageMode();
         boolean notifyLanguageMode = _open;
-        if (notifyLanguageMode) {
-            mode.didClose(_bufferContext);
-        }
+        String previousText = notifyLanguageMode ? _string.toString() : null;
         _string = new StringBuilder(content == null ? "" : content);
         _dormant = false;
         _folds.clear();
@@ -326,7 +323,7 @@ public class Buffer {
             cursor.setPosition(Math.min(cursor.getPosition(), _string.length()));
         }
         if (notifyLanguageMode) {
-            mode.didOpen(_bufferContext);
+            mode.didReplace(_bufferContext, previousText);
         }
         notifyContentChanged();
     }

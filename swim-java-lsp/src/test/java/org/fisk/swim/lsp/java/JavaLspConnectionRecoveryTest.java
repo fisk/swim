@@ -1,6 +1,8 @@
 package org.fisk.swim.lsp.java;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Field;
@@ -11,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
@@ -72,6 +75,80 @@ class JavaLspConnectionRecoveryTest {
             assertEquals(1, provider.starts.get());
             assertEquals(0, provider.closes.get());
         } finally {
+            client.shutdown();
+        }
+    }
+
+    @Test
+    void shutdownHookClosesProviderEvenBeforeSessionIsPublished() {
+        var closes = new AtomicInteger();
+        var provider = new JavaLspProvider() {
+            @Override
+            public boolean isAvailable() {
+                return true;
+            }
+
+            @Override
+            public Session start(Path project, Path workspace, LanguageClient client, ClientCapabilities capabilities,
+                    Object options, long timeoutSeconds) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public void close() {
+                closes.incrementAndGet();
+            }
+        };
+        var client = new JavaLSPClient(provider);
+        client.createShutdownHook().run();
+        assertEquals(1, closes.get());
+        assertFalse(client.isEnabled());
+    }
+
+    @Test
+    void shutdownCancelsPendingStartupAndClosesLateSession() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var providerCloses = new AtomicInteger();
+        var sessionCloses = new AtomicInteger();
+        var server = new RecordingProvider(CompletableFuture.completedFuture(new SemanticTokens(List.of())));
+        var provider = new JavaLspProvider() {
+            @Override
+            public boolean isAvailable() {
+                return true;
+            }
+
+            @Override
+            public Session start(Path project, Path workspace, LanguageClient client, ClientCapabilities capabilities,
+                    Object options, long timeoutSeconds) throws Exception {
+                entered.countDown();
+                assertTrue(release.await(5, TimeUnit.SECONDS));
+                return new Session(server, new ServerCapabilities(), sessionCloses::incrementAndGet, "late test server");
+            }
+
+            @Override
+            public void close() {
+                providerCloses.incrementAndGet();
+                release.countDown();
+            }
+        };
+        var client = new JavaLSPClient(provider);
+        Field swimHome = JavaLSPClient.class.getDeclaredField("_swimHomePath");
+        swimHome.setAccessible(true);
+        swimHome.set(client, tempDir.resolve("swim-home"));
+        try {
+            client.startServer(tempDir);
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            client.shutdown();
+            client.shutdown();
+
+            assertEquals(1, providerCloses.get());
+            assertEquals(1, sessionCloses.get());
+            assertNull(client.getServer());
+            assertFalse(client.hasStarted());
+            assertFalse(client.isEnabled());
+        } finally {
+            release.countDown();
             client.shutdown();
         }
     }

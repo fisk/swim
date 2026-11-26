@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -146,7 +147,8 @@ public class JavaLSPClient extends Thread implements LanguageMode, DiagnosticAct
     private boolean _started = false;
     private boolean _startupComplete = false;
     private boolean _launchAttempted = false;
-    private boolean _enabled = true;
+    private volatile boolean _enabled = true;
+    private volatile boolean _closed;
     private Throwable _startupError;
     private Thread _workerThread;
     private LanguageServer _server;
@@ -179,6 +181,9 @@ public class JavaLSPClient extends Thread implements LanguageMode, DiagnosticAct
     private Thread _shutdownHook;
     private AutoCloseable _providerConnection;
     private final Set<BufferContext> _openDocuments = Collections.newSetFromMap(new IdentityHashMap<>());
+    // LSP owns documents by URI, while editor views and Nemo leases own buffer contexts.
+    // Ownership and queued lifecycle notifications are guarded by _openDocuments.
+    private final Set<String> _serverDocumentUris = new HashSet<>();
     private final AtomicBoolean _recoveryPending = new AtomicBoolean();
 
     private Path _projectPath;
@@ -371,12 +376,14 @@ public class JavaLSPClient extends Thread implements LanguageMode, DiagnosticAct
     }
 
     public synchronized void startServer(Path filePath) {
-        if (!_enabled || _launchAttempted) {
+        if (_closed || !_enabled || _launchAttempted) {
             return;
         }
         _projectPath = getProjectPath(filePath);
         _workspacePath = getWorkspacePath(_swimHomePath, _projectPath);
         _launchAttempted = true;
+        _shutdownHook = createShutdownHook();
+        Runtime.getRuntime().addShutdownHook(_shutdownHook);
         var thread = new Thread(this::run, "swim-java-lsp");
         thread.setDaemon(true);
         _workerThread = thread;
@@ -384,13 +391,13 @@ public class JavaLSPClient extends Thread implements LanguageMode, DiagnosticAct
     }
 
     private void signalStartupSuccess() {
+        restoreOpenDocuments();
         synchronized (_lock) {
             _started = true;
             _startupComplete = true;
             _startupError = null;
             _lock.notifyAll();
         }
-        restoreOpenDocuments();
     }
 
     private void signalStartupFailure(Throwable error) {
@@ -421,7 +428,10 @@ public class JavaLSPClient extends Thread implements LanguageMode, DiagnosticAct
                     _providerConnection = null;
                     shutdownHook = _shutdownHook;
                     _shutdownHook = null;
-                    _server = null;
+                    synchronized (_openDocuments) {
+                        _server = null;
+                        _serverDocumentUris.clear();
+                    }
                     _capabilities = null;
                     _documentChangeBatcher.clear();
                     clearSemanticTokensCache();
@@ -466,20 +476,43 @@ public class JavaLSPClient extends Thread implements LanguageMode, DiagnosticAct
     }
 
     private void restoreOpenDocuments() {
-        List<BufferContext> documents;
         synchronized (_openDocuments) {
-            documents = List.copyOf(_openDocuments);
-        }
-        for (var document : documents) {
-            if (document == null || document.getBuffer() == null) {
-                continue;
+            var documents = new LinkedHashMap<String, BufferContext>();
+            for (var document : _openDocuments) {
+                String uri = document.getBuffer().getURI().toString();
+                documents.merge(uri, document, JavaLSPClient::preferredDocument);
             }
-            var params = new DidOpenTextDocumentParams();
-            params.setTextDocument(document.getBuffer().getTextDocument());
-            enqueueLspRequest("restore didOpen", () -> _server.getTextDocumentService().didOpen(params));
-            scheduleSemanticHighlightRefresh(document);
-            _features.refreshDocumentContext(document);
+            for (var document : documents.values()) {
+                openServerDocument(document);
+            }
         }
+    }
+
+    private static BufferContext preferredDocument(BufferContext first, BufferContext second) {
+        var preferred = Comparator.comparing((BufferContext context) -> context.getBuffer().isModified())
+                .thenComparingInt(context -> context.getBuffer().getVersion());
+        return preferred.compare(first, second) >= 0 ? first : second;
+    }
+
+    // Caller holds _openDocuments so an open/close decision and its enqueue stay ordered.
+    private void openServerDocument(BufferContext document) {
+        String uri = document.getBuffer().getURI().toString();
+        if (!_enabled || _server == null || !_serverDocumentUris.add(uri)) {
+            return;
+        }
+        document = _openDocuments.stream()
+                .filter(context -> uri.equals(context.getBuffer().getURI().toString()))
+                .reduce(JavaLSPClient::preferredDocument).orElse(document);
+        clearSemanticTokensCache(uri);
+        var server = _server;
+        var params = new DidOpenTextDocumentParams(getTextDocument(document));
+        enqueueLspRequest("didOpen", () -> {
+            if (_server == server) {
+                server.getTextDocumentService().didOpen(params);
+            }
+        });
+        scheduleSemanticHighlightRefresh(document);
+        _features.refreshDocumentContext(document);
     }
 
     private void initColours() {
@@ -659,24 +692,30 @@ public class JavaLSPClient extends Thread implements LanguageMode, DiagnosticAct
         }), UiTheme.SEMANTIC_KEYWORD);
     }
 
-    private synchronized void clearSemanticTokensCache() {
+    private void clearSemanticTokensCache() {
         _semanticTokens.clear();
     }
 
-    private synchronized void clearSemanticTokensCache(String uri) {
+    private void clearSemanticTokensCache(String uri) {
         _semanticTokens.clear(uri);
     }
 
     Thread createShutdownHook() {
         return new Thread(() -> {
-            if (_providerConnection == null) {
-                return;
+            AutoCloseable connection;
+            synchronized (this) {
+                _enabled = false;
+                connection = _providerConnection;
+                _providerConnection = null;
             }
-            try {
-                _providerConnection.close();
-            } catch (Exception e) {
+            _provider.close();
+            if (connection != null) {
+                try {
+                    connection.close();
+                } catch (Exception e) {
+                }
             }
-        });
+        }, "swim-java-lsp-shutdown");
     }
 
     LanguageClient createLanguageClient() {
@@ -850,22 +889,25 @@ public class JavaLSPClient extends Thread implements LanguageMode, DiagnosticAct
             // A plugin reload can call shutdown while provider.start is
             // blocked. The session is not yet in _providerConnection then,
             // so close this late result explicitly to avoid an orphan server.
-            if (!_enabled) {
-                try {
-                    session.closeable().close();
-                } catch (Exception closeError) {
-                    _log.debug("Error closing Java LSP started during shutdown", closeError);
+            synchronized (this) {
+                if (!_closed && _enabled) {
+                    synchronized (_openDocuments) {
+                        _serverDocumentUris.clear();
+                        _server = session.server();
+                    }
+                    _capabilities = session.capabilities();
+                    _providerConnection = session.closeable();
+                    _providerDescription = session.description();
+                    _log.debug("Java LSP provider: " + session.description());
+                    signalStartupSuccess();
+                    return;
                 }
-                return;
             }
-            _server = session.server();
-            _capabilities = session.capabilities();
-            _providerConnection = session.closeable();
-            _providerDescription = session.description();
-            _log.debug("Java LSP provider: " + session.description());
-            _shutdownHook = createShutdownHook();
-            Runtime.getRuntime().addShutdownHook(_shutdownHook);
-            signalStartupSuccess();
+            try {
+                session.closeable().close();
+            } catch (Exception closeError) {
+                _log.debug("Error closing Java LSP started during shutdown", closeError);
+            }
         } catch (Exception e) {
             signalStartupFailure(e);
             throw new RuntimeException("Exception initializing LSP server", e);
@@ -952,7 +994,9 @@ public class JavaLSPClient extends Thread implements LanguageMode, DiagnosticAct
             setup();
         } catch (Throwable e) {
             signalStartupFailure(e);
-            _log.error("Error setting up LSP server", e);
+            if (!_closed) {
+                _log.error("Error setting up LSP server", e);
+            }
         }
     }
 
@@ -989,44 +1033,61 @@ public class JavaLSPClient extends Thread implements LanguageMode, DiagnosticAct
             BufferContext bufferContext,
             org.eclipse.lsp4j.VersionedTextDocumentIdentifier textDocument,
             List<TextDocumentContentChangeEvent> contentChanges) {
-        _documentChangeBatcher.queue(
-                bufferContext.getBuffer().getURI().toString(),
-                bufferContext.getBuffer().getPath(),
-                textDocument,
-                contentChanges);
+        synchronized (_openDocuments) {
+            String uri = bufferContext.getBuffer().getURI().toString();
+            _documentChangeBatcher.queue(uri, bufferContext.getBuffer().getPath(), textDocument, contentChanges);
+        }
     }
 
     private void flushPendingDocumentChanges(String uri) {
         _documentChangeBatcher.flush(uri);
     }
 
-    public synchronized void shutdown() {
+    public void shutdown() {
+        AutoCloseable connection;
+        Thread worker;
+        Thread hook;
+        synchronized (this) {
+            if (_closed) {
+                return;
+            }
+            _closed = true;
+            _enabled = false;
+            connection = _providerConnection;
+            _providerConnection = null;
+            worker = _workerThread;
+            _workerThread = null;
+            hook = _shutdownHook;
+            _shutdownHook = null;
+        }
         _features.clearAllDocumentContexts();
         _lspRequestQueue.shutdown();
         _documentChangeBatcher.clear();
-        if (_shutdownHook != null) {
+        _provider.close();
+        if (hook != null) {
             try {
-                Runtime.getRuntime().removeShutdownHook(_shutdownHook);
+                Runtime.getRuntime().removeShutdownHook(hook);
             } catch (IllegalStateException e) {
             }
-            _shutdownHook = null;
         }
-        if (_providerConnection != null) {
+        if (connection != null) {
             try {
-                _providerConnection.close();
+                connection.close();
             } catch (Exception e) {
             }
-            _providerConnection = null;
         }
-        if (_workerThread != null && Thread.currentThread() != _workerThread) {
+        if (worker != null && Thread.currentThread() != worker) {
             try {
-                _workerThread.join(2000);
+                worker.join(2000);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
         }
-        _workerThread = null;
-        _server = null;
+        synchronized (_openDocuments) {
+            _server = null;
+            _serverDocumentUris.clear();
+            _openDocuments.clear();
+        }
         _capabilities = null;
         _providerDescription = "";
         clearSemanticTokensCache();
@@ -1034,10 +1095,13 @@ public class JavaLSPClient extends Thread implements LanguageMode, DiagnosticAct
         cancelCompletion();
         cancelDefinitionMenu();
         cancelSnippet();
-        _started = false;
-        _startupComplete = false;
-        _launchAttempted = false;
-        _startupError = null;
+        synchronized (_lock) {
+            _started = false;
+            _startupComplete = true;
+            _launchAttempted = false;
+            _startupError = null;
+            _lock.notifyAll();
+        }
     }
 
     public List<ColorInformation> decorateBuffer(BufferContext bufferContext) {
@@ -2288,42 +2352,75 @@ public class JavaLSPClient extends Thread implements LanguageMode, DiagnosticAct
     public void didOpen(BufferContext bufferContext) {
         JavaLspPluginSupport.attachTreeSitter(bufferContext);
         synchronized (_openDocuments) {
-            _openDocuments.add(bufferContext);
+            if (_openDocuments.add(bufferContext)) {
+                openServerDocument(bufferContext);
+            }
         }
-        if (!_enabled || _server == null) {
-            return;
+    }
+
+    @Override
+    public void didReplace(BufferContext bufferContext, String previousText) {
+        synchronized (_openDocuments) {
+            String uri = bufferContext.getBuffer().getURI().toString();
+            if (!_enabled || _server == null || !_openDocuments.contains(bufferContext)
+                    || !_serverDocumentUris.contains(uri)) {
+                return;
+            }
+            // NetBeans retains document references during close cleanup. Reopening
+            // immediately can return a disposed document. Keep this document open and
+            // replace its old range; this server also requires non-null change ranges.
+            int line = 0;
+            int lineStart = 0;
+            for (int index = 0; index < previousText.length(); index++) {
+                if (previousText.charAt(index) == '\n') {
+                    line++;
+                    lineStart = index + 1;
+                }
+            }
+            var range = new Range(new Position(0, 0), new Position(line, previousText.length() - lineStart));
+            clearSemanticTokensCache(uri);
+            _features.clearDocumentContext(bufferContext);
+            DiagnosticService.getInstance().clear(DIAGNOSTIC_PROVIDER_ID, uri);
+            cancelSnippet();
+            cancelCompletion();
+            queueDocumentChanges(bufferContext, bufferContext.getBuffer().getVersionedTextDocumentID(),
+                    List.of(new TextDocumentContentChangeEvent(range, previousText.length(), bufferContext.getBuffer().getString())));
+            scheduleSemanticHighlightRefresh(bufferContext);
+            _features.refreshDocumentContext(bufferContext);
         }
-        clearSemanticTokensCache(bufferContext.getBuffer().getURI().toString());
-        _log.debug("didOpen");
-        var params = new DidOpenTextDocumentParams();
-        params.setTextDocument(bufferContext.getBuffer().getTextDocument());
-        enqueueLspRequest("didOpen", () -> _server.getTextDocumentService().didOpen(params));
-        scheduleSemanticHighlightRefresh(bufferContext);
-        _features.refreshDocumentContext(bufferContext);
+        refreshDiagnosticsUi();
     }
 
     @Override
     public void didClose(BufferContext bufferContext) {
         JavaLspPluginSupport.detachTreeSitter(bufferContext);
         synchronized (_openDocuments) {
-            _openDocuments.remove(bufferContext);
+            if (!_openDocuments.remove(bufferContext)) {
+                return;
+            }
+            String uri = bufferContext.getBuffer().getURI().toString();
+            if (_openDocuments.stream().anyMatch(document -> uri.equals(document.getBuffer().getURI().toString()))) {
+                return;
+            }
+            cancelSnippet();
+            _features.clearDocumentContext(bufferContext);
+            if (!_serverDocumentUris.remove(uri)) {
+                return;
+            }
+            clearSemanticTokensCache(uri);
+            DiagnosticService.getInstance().clear(DIAGNOSTIC_PROVIDER_ID, uri);
+            cancelCompletion();
+            var server = _server;
+            if (_enabled && server != null) {
+                var params = new DidCloseTextDocumentParams(bufferContext.getBuffer().getTextDocumentID());
+                enqueueLspRequest("didClose", () -> {
+                    if (_server == server) {
+                        flushPendingDocumentChanges(uri);
+                        server.getTextDocumentService().didClose(params);
+                    }
+                });
+            }
         }
-        cancelSnippet();
-        _features.clearDocumentContext(bufferContext);
-        if (!_enabled || _server == null) {
-            return;
-        }
-        clearSemanticTokensCache(bufferContext.getBuffer().getURI().toString());
-        DiagnosticService.getInstance().clear(DIAGNOSTIC_PROVIDER_ID, bufferContext.getBuffer().getURI().toString());
-        cancelCompletion();
-        _log.debug("didClose");
-        String uri = bufferContext.getBuffer().getURI().toString();
-        var params = new DidCloseTextDocumentParams();
-        params.setTextDocument(bufferContext.getBuffer().getTextDocumentID());
-        enqueueLspRequest("didClose", () -> {
-            flushPendingDocumentChanges(uri);
-            _server.getTextDocumentService().didClose(params);
-        });
         refreshDiagnosticsUi();
     }
 

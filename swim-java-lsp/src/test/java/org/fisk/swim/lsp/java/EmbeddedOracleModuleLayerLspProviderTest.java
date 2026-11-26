@@ -1,6 +1,8 @@
 package org.fisk.swim.lsp.java;
 
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.FilterInputStream;
@@ -23,6 +25,48 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 class EmbeddedOracleModuleLayerLspProviderTest {
+    @Test
+    @Timeout(10)
+    void incompleteRuntimeCleanupPreservesForeignThreadsAndHooks() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(EmbeddedOracleModuleLayerLspProvider.hasRequiredJvmAccess());
+        ClassLoader hostLoader = Thread.currentThread().getContextClassLoader();
+        var done = new CountDownLatch(1);
+        var interrupted = new java.util.concurrent.atomic.AtomicBoolean();
+        try (var owner = new java.net.URLClassLoader(new java.net.URL[0], ClassLoader.getPlatformClassLoader())) {
+            var lifecycle = new EmbeddedNetBeansLifecycle(owner);
+            var worker = new Thread(() -> {
+                try {
+                    done.await();
+                } catch (InterruptedException e) {
+                    interrupted.set(true);
+                }
+            }, "synthetic-foreign-editor-worker");
+            // NetBeans can replace a host thread's context loader. That alone
+            // must never make a host thread or shutdown hook belong to NetBeans.
+            worker.setContextClassLoader(owner);
+            var hook = new Thread(() -> {}, "synthetic-foreign-editor-hook");
+            hook.setContextClassLoader(owner);
+            Runtime.getRuntime().addShutdownHook(hook);
+            worker.start();
+            Logger logger = Logger.getLogger("org.openide.util.Exceptions");
+            var filter = logger.getFilter();
+            try {
+                lifecycle.beginShutdown();
+                assertTrue(lifecycle.shutdown(null).isEmpty());
+                assertTrue(worker.isAlive());
+                assertFalse(interrupted.get());
+                assertSame(hostLoader, worker.getContextClassLoader());
+                assertSame(hostLoader, hook.getContextClassLoader());
+                assertSame(filter, logger.getFilter());
+                assertTrue(Runtime.getRuntime().removeShutdownHook(hook), "Cleanup removed a foreign shutdown hook");
+            } finally {
+                Runtime.getRuntime().removeShutdownHook(hook);
+                done.countDown();
+                worker.join(1000);
+            }
+        }
+    }
+
     @Test
     @Timeout(10)
     void closingListeningSocketDoesNotLogAnExceptionToTheTerminal() throws Exception {

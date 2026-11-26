@@ -12,6 +12,13 @@ public interface LanguageMode {
     void didSave(BufferContext bufferContext);
     void didClose(BufferContext bufferContext);
     void didOpen(BufferContext bufferContext);
+
+    /** Synchronizes a complete buffer replacement after its text and layout have changed. */
+    default void didReplace(BufferContext bufferContext, String previousText) {
+        didClose(bufferContext);
+        didOpen(bufferContext);
+    }
+
     int getIndentationLevel(BufferContext bufferContext);
     boolean isIndentationEnd(BufferContext bufferContext, String chracter);
     TextDocumentItem getTextDocument(BufferContext bufferContext);
