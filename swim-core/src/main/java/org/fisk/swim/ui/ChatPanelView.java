@@ -178,7 +178,9 @@ public class ChatPanelView extends View implements KeyBindingHintProvider {
 
   public void showChoices(String title, List<Choice> choices, Runnable onCancel) {
     if (Window.getInstance() != null
-        && Window.getInstance().blockEditorDriveAction("choice menu", "choice menus require host action")) return;
+        && Window.getInstance().blockEditorDriveAction("choice menu", "choice menus require host action")) {
+          return;
+        }
     _choices = List.copyOf(choices);
     _choiceTitle = title;
     _choiceFilter = "";
@@ -198,12 +200,16 @@ public class ChatPanelView extends View implements KeyBindingHintProvider {
     _choices = null;
     _cancelChoices = () -> {};
     refreshChrome();
-    if (cancel) onCancel.run();
+    if (cancel) {
+      onCancel.run();
+    }
   }
 
   private void handleChoiceKey(KeyStroke key) {
     if (Window.getInstance() != null
-        && Window.getInstance().blockEditorDriveAction("choice menu", "choice menus require host action")) return;
+        && Window.getInstance().blockEditorDriveAction("choice menu", "choice menus require host action")) {
+          return;
+        }
     var matches = matchingChoices();
     switch (key.getKeyType()) {
       case Escape -> closeChoices(true);
@@ -217,11 +223,15 @@ public class ChatPanelView extends View implements KeyBindingHintProvider {
         }
       }
       case Backspace -> {
-        if (!_choiceFilter.isEmpty()) _choiceFilter = _choiceFilter.substring(0, _choiceFilter.length() - 1);
+        if (!_choiceFilter.isEmpty()) {
+          _choiceFilter = _choiceFilter.substring(0, _choiceFilter.length() - 1);
+        }
         _choiceSelection = 0;
       }
       case Character -> {
-        if (!key.isCtrlDown() && !key.isAltDown()) _choiceFilter += key.getCharacter();
+        if (!key.isCtrlDown() && !key.isAltDown()) {
+          _choiceFilter += key.getCharacter();
+        }
         _choiceSelection = 0;
       }
       default -> { }

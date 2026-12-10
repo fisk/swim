@@ -34,7 +34,9 @@ final class NemoAccounts {
       name = document.accounts().keySet().iterator().next();
     }
     String account = document.accounts().get(name);
-    if (account == null) throw new IllegalArgumentException("Account configuration unavailable");
+    if (account == null) {
+      throw new IllegalArgumentException("Account configuration unavailable");
+    }
     var shared = NemoClient.loadFlatConfiguration(document.shared());
     return shared.withConnection(NemoClient.loadFlatConfiguration(account)).withAccountProfile(name);
   }
@@ -45,12 +47,18 @@ final class NemoAccounts {
       var root = JsonParser.parseString(raw).getAsJsonObject();
       if (root.has("accounts")) {
         for (var entry : root.remove("accounts").getAsJsonObject().entrySet()) {
-          if (!valid(entry.getKey())) throw new IllegalArgumentException("Invalid account name");
+          if (!valid(entry.getKey())) {
+            throw new IllegalArgumentException("Invalid account name");
+          }
           accounts.put(entry.getKey(), entry.getValue().getAsJsonObject().toString());
         }
-        if (accounts.isEmpty()) throw new IllegalArgumentException("At least one account is required");
+        if (accounts.isEmpty()) {
+          throw new IllegalArgumentException("At least one account is required");
+        }
         root.keySet().removeIf(NemoAccounts::connectionKey);
-      } else accounts.put("default", raw);
+      } else {
+        accounts.put("default", raw);
+      }
       return new Document(root.toString(), accounts);
     }
     var ordered = new LinkedHashMap<String, String>();
@@ -66,14 +74,22 @@ final class NemoAccounts {
     for (var entry : ordered.entrySet()) {
       if (entry.getKey().startsWith("account.")) {
         String[] parts = entry.getKey().split("\\.", 3);
-        if (parts.length != 3 || !valid(parts[1]) || parts[2].isBlank()) throw new IllegalArgumentException("Invalid account setting");
+        if (parts.length != 3 || !valid(parts[1]) || parts[2].isBlank()) {
+          throw new IllegalArgumentException("Invalid account setting");
+        }
         profiles.computeIfAbsent(parts[1], ignored -> new Properties()).setProperty(parts[2], entry.getValue());
-      } else shared.setProperty(entry.getKey(), entry.getValue());
+      } else {
+        shared.setProperty(entry.getKey(), entry.getValue());
+      }
     }
-    if (profiles.isEmpty()) accounts.put("default", raw);
+    if (profiles.isEmpty()) {
+      accounts.put("default", raw);
+    }
     else {
       shared.keySet().removeIf(key -> connectionKey(key.toString()));
-      for (var entry : profiles.entrySet()) accounts.put(entry.getKey(), serialize(entry.getValue()));
+      for (var entry : profiles.entrySet()) {
+        accounts.put(entry.getKey(), serialize(entry.getValue()));
+      }
     }
     return new Document(serialize(shared), accounts);
   }

@@ -782,7 +782,8 @@ public class NemoClient {
           .temperature(account._temperature).topP(account._topP).build();
     }
 
-    String accountProfile() { return _accountProfile; }
+    String accountProfile() {
+ return _accountProfile; }
 
     Configuration withAccountProfile(String name) {
       var builder = new Builder(this);
@@ -7242,7 +7243,9 @@ public class NemoClient {
         conversation._accountUnavailable = true;
       }
     }
-    if (conversation._account.isBlank()) conversation._account = configuration.accountProfile();
+    if (conversation._account.isBlank()) {
+      conversation._account = configuration.accountProfile();
+    }
     if (!conversation._modelOverride.isBlank()) {
       configuration = configuration.withModel(conversation._modelOverride);
     }
@@ -7914,8 +7917,12 @@ public class NemoClient {
 
   private void handleAccountCommand(Conversation conversation, String argument) {
     var window = Window.getInstance();
-    if (window != null && window.blockEditorDriveAction("Nemo account selection", "Nemo settings require host action")) return;
-    if (conversation._panelView == null) return;
+    if (window != null && window.blockEditorDriveAction("Nemo account selection", "Nemo settings require host action")) {
+      return;
+    }
+    if (conversation._panelView == null) {
+      return;
+    }
     if (conversation._pending) {
       appendAssistantNote(conversation, "Wait for the active request or :abort before switching accounts.");
       return;
@@ -7931,7 +7938,9 @@ public class NemoClient {
       for (String account : NemoAccounts.list(getConfigPath())) {
         choices.add(new ChatPanelView.Choice(account + (account.equals(conversation._account) ? " (current)" : ""),
             "Use this account with the existing conversation history", () -> {
-              if (modelPickerCurrent(conversation, generation)) openModelPicker(conversation, "", account);
+              if (modelPickerCurrent(conversation, generation)) {
+                openModelPicker(conversation, "", account);
+              }
             }));
       }
       conversation._panelView.showChoices("Account · current: " + conversation._account + " · Esc cancels",
@@ -7943,8 +7952,12 @@ public class NemoClient {
 
   private void openModelPicker(Conversation conversation, String argument, String account) {
     var window = Window.getInstance();
-    if (window != null && window.blockEditorDriveAction("Nemo model selection", "Nemo settings require host action")) return;
-    if (conversation._panelView == null) return;
+    if (window != null && window.blockEditorDriveAction("Nemo model selection", "Nemo settings require host action")) {
+      return;
+    }
+    if (conversation._panelView == null) {
+      return;
+    }
     cancelModelPicker(conversation);
     long generation = conversation._modelPickerGeneration;
     var configuration = conversation._configuration;
@@ -7957,10 +7970,14 @@ public class NemoClient {
       if (account != null) {
         try {
           selected = NemoAccounts.load(getConfigPath(), account, configuration);
-          if (selected.requiresApiKey() && selected.apiKey().isBlank()) throw new IllegalArgumentException();
+          if (selected.requiresApiKey() && selected.apiKey().isBlank()) {
+            throw new IllegalArgumentException();
+          }
         } catch (RuntimeException e) {
           EventThread.getInstance().enqueue(new RunnableEvent(() -> {
-            if (!modelPickerCurrent(conversation, generation)) return;
+            if (!modelPickerCurrent(conversation, generation)) {
+              return;
+            }
             conversation._panelView.showChoices("Account unavailable · credentials/configuration required",
                 List.of(new ChatPanelView.Choice("Cancel", "Keep current account", cancel)), cancel);
           }));
@@ -7971,7 +7988,9 @@ public class NemoClient {
       String notice = "";
       try {
         models = loader.load(selected);
-        if (models.isEmpty()) throw new IOException("Empty model catalog");
+        if (models.isEmpty()) {
+          throw new IOException("Empty model catalog");
+        }
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
         return;
@@ -7984,7 +8003,9 @@ public class NemoClient {
       String status = notice;
       Configuration chosen = selected;
       EventThread.getInstance().enqueue(new RunnableEvent(() -> {
-        if (!modelPickerCurrent(conversation, generation)) return;
+        if (!modelPickerCurrent(conversation, generation)) {
+          return;
+        }
         conversation._pickerConfiguration = chosen;
         conversation._pickerAccount = account;
         showModelChoices(conversation, generation, chosen, available, argument.trim(), status);
@@ -8007,7 +8028,9 @@ public class NemoClient {
 
   private synchronized void cancelModelPicker(Conversation conversation) {
     conversation._modelPickerGeneration++;
-    if (conversation._modelCatalogWorker != null) conversation._modelCatalogWorker.interrupt();
+    if (conversation._modelCatalogWorker != null) {
+      conversation._modelCatalogWorker.interrupt();
+    }
     conversation._modelCatalogWorker = null;
     conversation._pickerConfiguration = null;
     conversation._pickerAccount = null;
@@ -8020,7 +8043,9 @@ public class NemoClient {
 
   private synchronized void showModelChoices(Conversation conversation, long generation,
       Configuration configuration, List<NemoModelCatalog.Model> models, String requested, String notice) {
-    if (!modelPickerCurrent(conversation, generation)) return;
+    if (!modelPickerCurrent(conversation, generation)) {
+      return;
+    }
     conversation._modelCatalogWorker = null;
     if (!requested.isBlank()) {
       for (var model : models) {
@@ -8037,14 +8062,18 @@ public class NemoClient {
           && (conversation._pickerAccount == null || conversation._pickerAccount.equals(conversation._account)) ? " (current)" : ""),
           model.id(), () -> showReasoningChoices(conversation, generation, model)));
     }
-    if (choices.isEmpty()) choices.add(new ChatPanelView.Choice("Cancel", "No models available", () -> cancelModelPicker(conversation)));
+    if (choices.isEmpty()) {
+      choices.add(new ChatPanelView.Choice("Cancel", "No models available", () -> cancelModelPicker(conversation)));
+    }
     conversation._panelView.showChoices("Model · 1/2 · type to filter · Esc cancels"
         + " · account: " + (conversation._pickerAccount == null ? conversation._account : conversation._pickerAccount)
         + (notice.isBlank() ? "" : "\n" + notice), choices, () -> cancelModelPicker(conversation));
   }
 
   private synchronized void showReasoningChoices(Conversation conversation, long generation, NemoModelCatalog.Model model) {
-    if (!modelPickerCurrent(conversation, generation)) return;
+    if (!modelPickerCurrent(conversation, generation)) {
+      return;
+    }
     var choices = new ArrayList<ChatPanelView.Choice>();
     if (model.efforts().isEmpty()) {
       choices.add(new ChatPanelView.Choice("Provider default", "No reasoning capability metadata; omit the effort override",
@@ -8054,8 +8083,12 @@ public class NemoClient {
         var choice = new ChatPanelView.Choice(effort.value()
             + (effort.value().equals(model.defaultEffort()) ? " (default)" : ""), effort.description(),
             () -> applyModelChoice(conversation, generation, model, effort.value()));
-        if (effort.value().equals(model.defaultEffort())) choices.addFirst(choice);
-        else choices.add(choice);
+        if (effort.value().equals(model.defaultEffort())) {
+          choices.addFirst(choice);
+        }
+        else {
+          choices.add(choice);
+        }
       }
     }
     conversation._panelView.showChoices("Reasoning · 2/2 · " + model.label() + " · Esc cancels",
@@ -8063,9 +8096,13 @@ public class NemoClient {
   }
 
   private synchronized void applyModelChoice(Conversation conversation, long generation, NemoModelCatalog.Model model, String effort) {
-    if (!modelPickerCurrent(conversation, generation)) return;
+    if (!modelPickerCurrent(conversation, generation)) {
+      return;
+    }
     var window = Window.getInstance();
-    if (window != null && window.blockEditorDriveAction("Nemo model selection", "Nemo settings require host action")) return;
+    if (window != null && window.blockEditorDriveAction("Nemo model selection", "Nemo settings require host action")) {
+      return;
+    }
     boolean accountChanged = conversation._pickerAccount != null;
     if (accountChanged && conversation._pending) {
       cancelModelPicker(conversation);
@@ -8085,8 +8122,10 @@ public class NemoClient {
     conversation._updatedAtMillis = System.currentTimeMillis();
     cancelModelPicker(conversation);
     persistSessions();
-    if (accountChanged) appendAssistantNote(conversation, "Using account: " + conversation._account
+    if (accountChanged) {
+      appendAssistantNote(conversation, "Using account: " + conversation._account
         + ". Existing conversation history will be sent to this backend on your next request.");
+    }
     appendAssistantNote(conversation, "Using model: " + model.id() + "; reasoning: "
         + (effort.isBlank() ? "provider default" : effort) + ". Applies to the next Nemo request.");
   }

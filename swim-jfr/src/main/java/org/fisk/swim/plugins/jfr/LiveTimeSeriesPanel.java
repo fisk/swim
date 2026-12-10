@@ -36,7 +36,9 @@ public final class LiveTimeSeriesPanel implements SwimPanel {
   public LiveTimeSeriesPanel(String id, String title, int maxSamplesPerRun) {
     this.id = Objects.requireNonNull(id);
     this.title = Objects.requireNonNull(title);
-    if (maxSamplesPerRun < 1) throw new IllegalArgumentException("Sample limit must be positive");
+    if (maxSamplesPerRun < 1) {
+      throw new IllegalArgumentException("Sample limit must be positive");
+    }
     this.maxSamplesPerRun = maxSamplesPerRun;
     chart = new JfrPanel(title);
   }
@@ -79,7 +81,9 @@ public final class LiveTimeSeriesPanel implements SwimPanel {
       String name, double elapsedSeconds, double cpuPercent, long memoryBytes, double gcDemand,
       long heapCapacityBytes) {
     var samples = runs.get(name);
-    if (samples == null) throw new IllegalArgumentException("Unknown run: " + name);
+    if (samples == null) {
+      throw new IllegalArgumentException("Unknown run: " + name);
+    }
     if (!Double.isFinite(elapsedSeconds) || elapsedSeconds < 0 || elapsedSeconds > Long.MAX_VALUE / 1e9) {
       throw new IllegalArgumentException("Invalid elapsed time");
     }
@@ -93,7 +97,9 @@ public final class LiveTimeSeriesPanel implements SwimPanel {
     if (!samples.isEmpty() && time.isBefore(samples.getLast().time())) {
       throw new IllegalArgumentException("Samples must be in elapsed-time order");
     }
-    if (samples.size() == maxSamplesPerRun) samples.removeFirst();
+    if (samples.size() == maxSamplesPerRun) {
+      samples.removeFirst();
+    }
     samples.add(new JfrMetrics.Sample(time, Double.NaN, -1, heapCapacityBytes, cpuPercent, memoryBytes, -1, gcDemand));
     dirty = true;
   }
@@ -103,7 +109,9 @@ public final class LiveTimeSeriesPanel implements SwimPanel {
     dirty = true;
   }
 
-  public synchronized List<String> runNames() { return List.copyOf(runs.keySet()); }
+  public synchronized List<String> runNames() {
+    return List.copyOf(runs.keySet());
+  }
 
   /** Callbacks execute on the host input thread, outside the model lock; keep them short. */
   public synchronized LiveTimeSeriesPanel onKey(String key, String description, Runnable action) {
@@ -112,7 +120,9 @@ public final class LiveTimeSeriesPanel implements SwimPanel {
   }
 
   private void refresh() {
-    if (!dirty) return;
+    if (!dirty) {
+      return;
+    }
     var recordings = new ArrayList<JfrMetrics.Recording>();
     for (var samples : runs.values()) {
       recordings.add(new JfrMetrics.Recording(Instant.EPOCH,
@@ -122,8 +132,12 @@ public final class LiveTimeSeriesPanel implements SwimPanel {
     dirty = false;
   }
 
-  @Override public String getId() { return id; }
-  @Override public String getTitle() { return title; }
+  @Override public String getId() {
+    return id;
+  }
+  @Override public String getTitle() {
+    return title;
+  }
   @Override public synchronized List<String> render(int width, int height) {
     refresh();
     return chart.render(width, height);
@@ -135,8 +149,12 @@ public final class LiveTimeSeriesPanel implements SwimPanel {
   @Override public void syncToCurrentPath(Path ignored) { }
   @Override public SwimPanelResult handleInput(String input, int width, int height) {
     Binding binding;
-    synchronized (this) { binding = bindings.get(input); }
-    if (binding == null) return SwimPanelResult.ignored();
+    synchronized (this) {
+      binding = bindings.get(input);
+    }
+    if (binding == null) {
+      return SwimPanelResult.ignored();
+    }
     binding.action().run();
     return SwimPanelResult.successMessage(binding.description());
   }

@@ -25,7 +25,8 @@ final class NemoModelCatalog {
   interface Loader { List<Model> load(NemoClient.Configuration configuration) throws Exception; }
   record Effort(String value, String description) {}
   record Model(String id, String label, List<Effort> efforts, String defaultEffort) {
-    Model { efforts = List.copyOf(efforts); }
+    Model {
+ efforts = List.copyOf(efforts); }
   }
 
   static List<Model> load(NemoClient.Configuration config) throws Exception {
@@ -40,7 +41,9 @@ final class NemoModelCatalog {
 
   static List<Model> configuredModels(NemoClient.Configuration config) {
     var ids = new java.util.LinkedHashSet<String>();
-    if (!config.model().isBlank()) ids.add(config.model());
+    if (!config.model().isBlank()) {
+      ids.add(config.model());
+    }
     ids.addAll(config.modelOptions());
     // An offline config is not authoritative capability metadata for OpenAI.
     boolean openai = List.of("chatgpt", "openai", "responses", "openai-responses").contains(config.provider());
@@ -51,26 +54,40 @@ final class NemoModelCatalog {
 
   private static List<Model> apiModels(NemoClient.Configuration config) throws Exception {
     String base = config.baseUrl().replaceAll("/+$", "");
-    if (base.endsWith("/responses")) base = base.substring(0, base.length() - 10);
+    if (base.endsWith("/responses")) {
+      base = base.substring(0, base.length() - 10);
+    }
     var request = HttpRequest.newBuilder(URI.create(base + "/models"))
         .timeout(Duration.ofSeconds(15)).GET();
     var headers = new java.util.TreeMap<String, String>(String.CASE_INSENSITIVE_ORDER);
     headers.putAll(config.headers());
-    if (!config.apiKey().isBlank()) headers.putIfAbsent("Authorization", "Bearer " + config.apiKey());
-    if (!config.organization().isBlank()) headers.putIfAbsent("OpenAI-Organization", config.organization());
-    if (!config.project().isBlank()) headers.putIfAbsent("OpenAI-Project", config.project());
+    if (!config.apiKey().isBlank()) {
+      headers.putIfAbsent("Authorization", "Bearer " + config.apiKey());
+    }
+    if (!config.organization().isBlank()) {
+      headers.putIfAbsent("OpenAI-Organization", config.organization());
+    }
+    if (!config.project().isBlank()) {
+      headers.putIfAbsent("OpenAI-Project", config.project());
+    }
     headers.forEach(request::header);
     HttpResponse<String> response;
     try (var client = SwimHttpClients.newBuilder().connectTimeout(Duration.ofSeconds(10)).build()) {
       response = client.send(request.build(), HttpResponse.BodyHandlers.ofString());
     }
-    if (response.statusCode() / 100 != 2) throw new IOException("Model discovery HTTP " + response.statusCode());
+    if (response.statusCode() / 100 != 2) {
+      throw new IOException("Model discovery HTTP " + response.statusCode());
+    }
     var models = new ArrayList<Model>();
     for (var entry : JsonParser.parseString(response.body()).getAsJsonObject().getAsJsonArray("data")) {
       String id = string(entry.getAsJsonObject(), "id");
-      if (!id.isBlank()) models.add(new Model(id, id, List.of(), ""));
+      if (!id.isBlank()) {
+        models.add(new Model(id, id, List.of(), ""));
+      }
     }
-    if (models.isEmpty()) throw new IOException("Empty model catalog");
+    if (models.isEmpty()) {
+      throw new IOException("Empty model catalog");
+    }
     return List.copyOf(models);
   }
 
@@ -120,37 +137,55 @@ final class NemoModelCatalog {
         var params = new JsonObject();
         params.addProperty("limit", 100);
         params.addProperty("includeHidden", false);
-        if (!cursor.isBlank()) params.addProperty("cursor", cursor);
+        if (!cursor.isBlank()) {
+          params.addProperty("cursor", cursor);
+        }
         int id = page + 3;
         rpc(writer, id, "model/list", params);
         var result = reply(reader, id);
-        for (Model model : parseCodexPage(result)) models.put(model.id(), model);
+        for (Model model : parseCodexPage(result)) {
+          models.put(model.id(), model);
+        }
         cursor = string(result, "nextCursor");
         if (cursor.isBlank()) {
-          if (models.isEmpty()) throw new IOException("Empty model catalog");
+          if (models.isEmpty()) {
+            throw new IOException("Empty model catalog");
+          }
           return List.copyOf(models.values());
         }
-        if (!seenCursors.add(cursor)) throw new IOException("Repeated catalog cursor");
+        if (!seenCursors.add(cursor)) {
+          throw new IOException("Repeated catalog cursor");
+        }
       }
       throw new IOException("Model catalog page limit exceeded");
     }
   }
 
   static List<Model> parseCodexPage(JsonObject page) throws IOException {
-    if (!page.has("data") || !page.get("data").isJsonArray()) throw new IOException("Invalid model catalog");
+    if (!page.has("data") || !page.get("data").isJsonArray()) {
+      throw new IOException("Invalid model catalog");
+    }
     var models = new ArrayList<Model>();
     for (var value : page.getAsJsonArray("data")) {
       var entry = value.getAsJsonObject();
-      if (entry.has("hidden") && entry.get("hidden").getAsBoolean()) continue;
+      if (entry.has("hidden") && entry.get("hidden").getAsBoolean()) {
+        continue;
+      }
       String id = string(entry, "model");
-      if (id.isBlank()) id = string(entry, "id");
-      if (id.isBlank()) continue;
+      if (id.isBlank()) {
+        id = string(entry, "id");
+      }
+      if (id.isBlank()) {
+        continue;
+      }
       String label = string(entry, "displayName");
       var efforts = new ArrayList<Effort>();
       if (entry.has("supportedReasoningEfforts") && entry.get("supportedReasoningEfforts").isJsonArray()) {
         for (var effort : entry.getAsJsonArray("supportedReasoningEfforts")) {
           String name = string(effort.getAsJsonObject(), "reasoningEffort");
-          if (!name.isBlank()) efforts.add(new Effort(name, string(effort.getAsJsonObject(), "description")));
+          if (!name.isBlank()) {
+            efforts.add(new Effort(name, string(effort.getAsJsonObject(), "description")));
+          }
         }
       }
       models.add(new Model(id, label.isBlank() ? id : label, efforts, string(entry, "defaultReasoningEffort")));
@@ -170,8 +205,12 @@ final class NemoModelCatalog {
   private static JsonObject reply(BufferedReader reader, int id) throws IOException {
     for (String line; (line = reader.readLine()) != null;) {
       var message = JsonParser.parseString(line).getAsJsonObject();
-      if (!message.has("id") || message.get("id").isJsonNull() || message.get("id").getAsInt() != id) continue;
-      if (message.has("error")) throw new IOException("Codex model discovery failed");
+      if (!message.has("id") || message.get("id").isJsonNull() || message.get("id").getAsInt() != id) {
+        continue;
+      }
+      if (message.has("error")) {
+        throw new IOException("Codex model discovery failed");
+      }
       return message.getAsJsonObject("result");
     }
     throw new IOException("Codex model discovery disconnected");
