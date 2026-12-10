@@ -55,6 +55,41 @@ class NemoToolFailuresTest {
     }
 
     @Test
+    void readFilePreservesMultibyteUtf8Text() throws Exception {
+        Files.writeString(project.resolve("unicode.txt"), "café 日本語 😀\n");
+
+        assertEquals("1: café 日本語 😀", call("read_file", Map.of("path", "unicode.txt")));
+        assertTrue(ErrorReports.getInstance().history().isEmpty());
+        assertTrue(ErrorReports.getInstance().takePending().isEmpty());
+    }
+
+    @Test
+    void invalidUtf8ReturnsRecoveryGuidanceWithoutOpeningAnErrorReport() throws Exception {
+        Path file = project.resolve("invalid.txt");
+        byte[][] invalidContents = {
+            {'o', 'k', '\n', (byte) 0xe9},
+            {'o', 'k', '\n', (byte) 0xc3, '('},
+            {'o', 'k', '\n', (byte) 0xe2, (byte) 0x82}
+        };
+        for (byte[] content : invalidContents) {
+            Files.write(file, content);
+            for (int attempt = 0; attempt < 2; attempt++) {
+                String output = call("read_file", Map.of("path", "invalid.txt"));
+
+                assertTrue(ErrorReports.getInstance().history().isEmpty(), output);
+                assertTrue(ErrorReports.getInstance().takePending().isEmpty(), output);
+                assertTrue(output.contains("not valid UTF-8 text"), output);
+                assertTrue(output.contains("invalid.txt"), output);
+                assertTrue(output.contains("binary"), output);
+                assertTrue(output.contains("encoding"), output);
+                assertTrue(output.contains("convert a copy to UTF-8"), output);
+                assertFalse(output.contains("1: ok"), output);
+                assertArrayEquals(content, Files.readAllBytes(file));
+            }
+        }
+    }
+
+    @Test
     void outsideWorkspaceToolsReturnRecoveryGuidanceWithoutOpeningAnErrorReport() throws Exception {
         Path outside = Files.createDirectory(tempDir.resolve("outside"));
         Path secret = outside.resolve("private.txt");

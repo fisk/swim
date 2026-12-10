@@ -16,6 +16,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.channels.FileChannel;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.FileVisitResult;
@@ -251,7 +252,7 @@ public class NemoClient {
     }
   }
 
-  /** An expected policy rejection, returned to Nemo for recovery. */
+  /** An expected input or policy rejection, returned to Nemo for recovery. */
   private static final class ToolRequestRejectedException extends IOException {
     ToolRequestRejectedException(String message) {
       super(message);
@@ -2313,8 +2314,8 @@ public class NemoClient {
       return executeToolDetailed(configuration, context, call, executionSession);
     } catch (IOException e) {
       if (e instanceof ToolRequestRejectedException) {
-        // The guard already handled this request. Keep the rejection visible to
-        // Nemo and in the log without raising an editor bug report.
+        // Invalid inputs and policy rejections are ordinary tool results. Keep
+        // the reason visible without raising an editor bug report.
         _log.warn("Nemo tool {} rejected: {}", call.name(), e.getMessage());
       } else {
         _log.warn("Nemo tool {} failed", call.name(), e);
@@ -4235,6 +4236,12 @@ public class NemoClient {
           break;
         }
       }
+    } catch (CharacterCodingException e) {
+      throw new ToolRequestRejectedException(
+          "File is not valid UTF-8 text: "
+              + path
+              + ". It may be binary or use another encoding. Use a tool suited to the file format,"
+              + " or convert a copy to UTF-8 before retrying.");
     }
     return truncateOutput(configuration, output.toString());
   }
