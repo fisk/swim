@@ -294,7 +294,7 @@ public class Cursor {
     public void goNext(Pattern pattern) {
         var str = _bufferContext.getBuffer().getString();
         var matcher = pattern.matcher(str);
-        if (matcher.find(_position + 1)) {
+        if (_position < str.length() && matcher.find(Math.max(0, _position + 1))) {
             int start = matcher.start();
             _position = start;
             calculate();

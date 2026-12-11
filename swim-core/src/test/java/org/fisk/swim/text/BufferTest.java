@@ -10,6 +10,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Pattern;
 
 import org.fisk.swim.copy.Copy;
 import org.fisk.swim.api.SwimPluginPreloadRegistry;
@@ -80,6 +81,24 @@ class BufferTest {
         assertFalse(buffer.hibernateIfClean());
         assertFalse(buffer.isDormant());
         assertEquals("contents changed", buffer.getString());
+    }
+
+    @Test
+    void forwardSearchAtEndOfBufferAndAfterExternalShorteningDoesNotFail() throws IOException {
+        var buffer = createBuffer("first\nsecond", 80);
+        var cursor = buffer.getCursor();
+        cursor.setPosition(buffer.getLength());
+        cursor.goNext(Pattern.compile("first"));
+        assertEquals(buffer.getLength(), cursor.getPosition());
+
+        buffer.replaceContentsFromExternal("first");
+        assertEquals(5, cursor.getPosition());
+        cursor.goNext(Pattern.compile("first"));
+        assertEquals(5, cursor.getPosition());
+
+        buffer.replaceContentsFromExternal("");
+        cursor.goNext(Pattern.compile(".*"));
+        assertEquals(0, cursor.getPosition());
     }
 
     @Test
