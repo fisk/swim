@@ -33,6 +33,9 @@ final class NemoResponsesClient {
     private static final int MAX_TOOL_CONTEXT_CHARS = 1024 * 1024;
     private static final int MAX_TOOL_TRANSCRIPT_CHARS = 512 * 1024;
 
+    private static final Duration INITIAL_RETRY_DELAY = Duration.ofMillis(500);
+    private static final int MAX_RETRY_DELAY_DOUBLINGS = 4;
+
     NemoClient.ResponseResult request(NemoClient.Configuration configuration, BufferContext context,
             List<NemoClient.ChatTurn> turns, NemoClient.ToolExecutionSession executionSession)
             throws IOException, InterruptedException {
@@ -56,7 +59,6 @@ final class NemoResponsesClient {
         var toolTraces = new ArrayList<NemoClient.ToolTrace>();
         int toolContextChars = 0;
         int toolTranscriptChars = 0;
-        int attempts = Math.max(1, configuration.maxRetries() + 1);
         int failedAttempts = 0;
         while (true) {
             List<NemoClient.ChatTurn> queuedTurns = NemoClient.drainQueuedTurns(executionSession);
@@ -70,9 +72,17 @@ final class NemoResponsesClient {
                 failedAttempts = 0;
             } catch (IOException e) {
                 failedAttempts++;
-                if (failedAttempts >= attempts) {
-                    throw e;
+                if (e instanceof HttpFailure failure && !failure.isRetryable()) {
+                    throw failure;
                 }
+                if (failedAttempts > configuration.maxRetries()) {
+                    throw new IOException("Responses request failed after " + failedAttempts
+                            + (failedAttempts == 1 ? " attempt: " : " attempts: ")
+                            + NemoClient.compactRawBody(e.getMessage()), e);
+                }
+                // Retry this HTTP exchange, keeping the existing input and tool results.
+                long multiplier = 1L << Math.min(failedAttempts - 1, MAX_RETRY_DELAY_DOUBLINGS);
+                Thread.sleep(INITIAL_RETRY_DELAY.multipliedBy(multiplier));
                 continue;
             }
             cumulativeUsage = TokenUsage.sum(cumulativeUsage, tokenUsage(response));
@@ -167,9 +177,22 @@ final class NemoResponsesClient {
 
         HttpResponse<String> response = httpClient.send(request.build(), HttpResponse.BodyHandlers.ofString());
         if (response.statusCode() / 100 != 2) {
-            throw new IOException(NemoClient.compactRawBody(response.body()));
+            throw new HttpFailure(response.statusCode(), response.body());
         }
         return parseResponseBody(response.body());
+    }
+
+    private static final class HttpFailure extends IOException {
+        private final int status;
+
+        private HttpFailure(int status, String body) {
+            super("HTTP " + status + ": " + NemoClient.compactRawBody(body));
+            this.status = status;
+        }
+
+        private boolean isRetryable() {
+            return status == 408 || status == 429 || status / 100 == 5;
+        }
     }
 
     private static JsonObject requestBody(NemoClient.Configuration configuration, JsonArray input, JsonArray tools) {

@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -16,16 +17,20 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.fisk.swim.EventThread;
+import org.fisk.swim.text.BufferContext;
 import org.fisk.swim.ui.ChatPanelView;
 import org.fisk.swim.ui.HeadlessWindowHarness;
+import org.fisk.swim.ui.Rect;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -1038,6 +1043,75 @@ class NemoChatIT {
             }
         } finally {
             server.stop(0);
+        }
+    }
+
+    @Test
+    @Timeout(10)
+    void responsesWaitsAndRetriesAnUpstreamReset() throws Exception {
+        var count = new AtomicInteger();
+        var firstRequest = new AtomicLong();
+        var secondRequest = new AtomicLong();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        try {
+            server.createContext("/responses", exchange -> {
+                if (count.incrementAndGet() == 1) {
+                    firstRequest.set(System.nanoTime());
+                    sendTestResponse(exchange, 503, "upstream connection terminated");
+                } else {
+                    secondRequest.set(System.nanoTime());
+                    sendTestResponse(exchange, 200, responsesTextResponse("Recovered").toString());
+                }
+            });
+            server.start();
+            assertEquals("Recovered", requestWithOneRetry(server).text());
+            assertEquals(2, count.get());
+            assertTrue(secondRequest.get() - firstRequest.get() >= Duration.ofMillis(500).toNanos());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    @Timeout(10)
+    void responsesReportsStatusAndStopsAtTheRetryLimit() throws Exception {
+        var count = new AtomicInteger();
+        var status = new AtomicInteger(503);
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        try {
+            server.createContext("/responses", exchange -> {
+                count.incrementAndGet();
+                sendTestResponse(exchange, status.get(), "gateway error");
+            });
+            server.start();
+            var exhausted = assertThrows(IOException.class, () -> requestWithOneRetry(server));
+            assertTrue(exhausted.getMessage().contains("after 2 attempts: HTTP 503"));
+            assertEquals(2, count.get());
+
+            status.set(401);
+            var unauthorized = assertThrows(IOException.class, () -> requestWithOneRetry(server));
+            assertTrue(unauthorized.getMessage().startsWith("HTTP 401"));
+            assertEquals(3, count.get());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private NemoClient.ResponseResult requestWithOneRetry(HttpServer server) throws Exception {
+        var config = NemoClient.Configuration.builder().provider("chatgpt")
+                .baseUrl("http://127.0.0.1:" + server.getAddress().getPort())
+                .workspaceRoot(tempDir).maxRetries(1).toolWebSearch(false).build();
+        var context = new BufferContext(Rect.create(0, 0, 80, 16), writeFile("chat.txt", "hello"));
+        return new NemoResponsesClient().request(config, context,
+                List.of(new NemoClient.ChatTurn("me", "Hi")), null);
+    }
+
+    private static void sendTestResponse(HttpExchange exchange, int status, String body) throws IOException {
+        try (exchange) {
+            exchange.getRequestBody().readAllBytes();
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(status, bytes.length);
+            exchange.getResponseBody().write(bytes);
         }
     }
 
