@@ -3,6 +3,9 @@ package org.fisk.swim.text;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
@@ -14,6 +17,32 @@ import org.junit.jupiter.api.Test;
 import org.fisk.swim.terminal.TextColor;
 
 class AttributedStringTest {
+    @Test
+    void concurrentReadersCanLookUpDistantCharactersInTheSameStyledBuffer() throws Exception {
+        var string = AttributedString.create("x".repeat(3000), TextColor.ANSI.RED, TextColor.ANSI.BLACK);
+        string.append("y".repeat(1122), TextColor.ANSI.BLUE, TextColor.ANSI.BLACK);
+        var start = new CountDownLatch(1);
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var first = executor.submit(() -> {
+                start.await();
+                for (int i = 0; i < 10_000; i++) {
+                    assertEquals("x", string.getCharacter(2696).toString());
+                }
+                return null;
+            });
+            var second = executor.submit(() -> {
+                start.await();
+                for (int i = 0; i < 10_000; i++) {
+                    assertEquals("y", string.getCharacter(3500).toString());
+                }
+                return null;
+            });
+            start.countDown();
+            first.get(5, TimeUnit.SECONDS);
+            second.get(5, TimeUnit.SECONDS);
+        }
+    }
+
     @Test
     void formatSplitsFragmentWithoutChangingText() {
         var string = AttributedString.create("hello", TextColor.ANSI.DEFAULT, TextColor.ANSI.BLACK);

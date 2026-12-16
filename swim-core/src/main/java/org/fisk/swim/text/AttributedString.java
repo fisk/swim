@@ -62,8 +62,7 @@ public class AttributedString {
   private List<AttributedStringFragment> _fragments = new ArrayList<>();
   private List<ClickRange> _clickRanges = new ArrayList<>();
   private int _length = 0;
-  private int _characterLookupFragmentIndex = -1;
-  private int _characterLookupFragmentStart = 0;
+  private volatile int[] _fragmentEnds;
   private static final Object CLICK_MAP_LOCK = new Object();
   private static final List<RenderedClickRange> _renderedClickRanges = new ArrayList<>();
 
@@ -379,43 +378,52 @@ public class AttributedString {
   }
 
   public AttributedString getCharacter(int position) {
-    AttributeSet attributes = attributesAt(position);
-    int fragmentStart = _characterLookupFragmentStart;
-    var fragment = _fragments.get(_characterLookupFragmentIndex);
-    return AttributedString.create(
-        fragment._string.substring(position - fragmentStart, position - fragmentStart + 1),
-        attributes._foregroundColour,
-        attributes._backgroundColour);
+    int[] ends = fragmentEnds();
+    int index = fragmentIndex(position, ends);
+    int offset = position - (index == 0 ? 0 : ends[index - 1]);
+    var fragment = _fragments.get(index);
+    return AttributedString.create(fragment._string.substring(offset, offset + 1),
+        fragment._attributes._foregroundColour, fragment._attributes._backgroundColour);
   }
 
   public AttributeSet attributesAt(int position) {
-    if (position < 0 || position >= _length) {
+    return _fragments.get(fragmentIndex(position, fragmentEnds()))._attributes;
+  }
+
+  private int[] fragmentEnds() {
+    int[] ends = _fragmentEnds;
+    if (ends == null) {
+      ends = new int[_fragments.size()];
+      int end = 0;
+      for (int i = 0; i < ends.length; i++) {
+        end += _fragments.get(i)._string.length();
+        ends[i] = end;
+      }
+      // Publish the completed index. Readers never share a mutable lookup cursor.
+      _fragmentEnds = ends;
+    }
+    return ends;
+  }
+
+  private static int fragmentIndex(int position, int[] ends) {
+    if (position < 0 || ends.length == 0 || position >= ends[ends.length - 1]) {
       throw new RuntimeException("Invalid range at " + position);
     }
-    int fragmentIndex = 0;
-    int currentX = 0;
-    if (_characterLookupFragmentIndex >= 0
-        && _characterLookupFragmentIndex < _fragments.size()
-        && position >= _characterLookupFragmentStart) {
-      fragmentIndex = _characterLookupFragmentIndex;
-      currentX = _characterLookupFragmentStart;
-    }
-    for (int i = fragmentIndex; i < _fragments.size(); ++i) {
-      var fragment = _fragments.get(i);
-      int fragmentLength = fragment._string.length();
-      if (position >= currentX && position + 1 <= currentX + fragmentLength) {
-        _characterLookupFragmentIndex = i;
-        _characterLookupFragmentStart = currentX;
-        return fragment._attributes;
+    int low = 0;
+    int high = ends.length - 1;
+    while (low < high) {
+      int middle = (low + high) >>> 1;
+      if (ends[middle] <= position) {
+        low = middle + 1;
+      } else {
+        high = middle;
       }
-      currentX += fragmentLength;
     }
-    throw new RuntimeException("Invalid range at " + currentX);
+    return low;
   }
 
   private void resetCharacterLookupCache() {
-    _characterLookupFragmentIndex = -1;
-    _characterLookupFragmentStart = 0;
+    _fragmentEnds = null;
   }
 
   /** Draws through SWIM's renderer-neutral terminal surface. */

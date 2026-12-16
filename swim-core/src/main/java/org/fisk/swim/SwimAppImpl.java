@@ -188,6 +188,15 @@ public class SwimAppImpl implements SwimApp {
 
     @Override
     public void refresh(boolean forced) {
+        var eventThread = _bindings.getEventThread();
+        if (eventThread.isAlive()) {
+            eventThread.enqueue(() -> updateWindow(forced));
+        } else {
+            updateWindow(forced);
+        }
+    }
+
+    private void updateWindow(boolean forced) {
         var window = _bindings.getWindow();
         if (window != null) {
             window.update(forced);

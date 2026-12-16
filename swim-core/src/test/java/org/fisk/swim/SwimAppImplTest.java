@@ -101,6 +101,19 @@ class SwimAppImplTest {
     }
 
     @Test
+    void refreshQueuesForcedRepaintWhenEventThreadIsRunning() {
+        FakeBindings bindings = new FakeBindings();
+        bindings.eventThread.alive = true;
+        SwimAppImpl app = new SwimAppImpl(bindings);
+
+        app.refresh(true);
+
+        assertTrue(bindings.window.updateCalls.isEmpty());
+        bindings.eventThread.runQueued();
+        assertEquals(List.of(true), bindings.window.updateCalls);
+    }
+
+    @Test
     void showMessageEnqueuesWhenEventThreadIsAlive() {
         FakeBindings bindings = new FakeBindings();
         bindings.eventThread.alive = true;
